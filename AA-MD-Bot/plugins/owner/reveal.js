@@ -24,7 +24,7 @@ export default {
     if (!found) {
       for (let i = 0; i < 5 && !found; i++) {
         await new Promise((resolve) => setTimeout(resolve, 400));
-        found = await handleRevealByReply(msg, sock);
+        found = await handleRevealByReply(msg, sock, sock.sessionId);
       }
     }
     if (found) return;
