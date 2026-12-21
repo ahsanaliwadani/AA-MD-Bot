@@ -78,7 +78,8 @@ function getFromDisk(id) {
     if (!fs.existsSync(metaPath) || !fs.existsSync(binPath)) return null;
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     if (Date.now() - (meta.timestamp || 0) > DISK_TTL) {
-      storeDelete(id);
+      try { fs.unlinkSync(metaPath); } catch {}
+      try { fs.unlinkSync(binPath); } catch {}
       return null;
     }
     const buf = fs.readFileSync(binPath);
@@ -97,18 +98,14 @@ function storeGet(id) {
 }
 
 function storeDelete(id) {
-  const e = storeGet(id);
-  if (e) {
-    totalBytes -= e.buf?.length || 0;
-    viewOnceStore.delete(id);
-  }
+  if (!id) return;
+  viewOnceStore.delete(id);
   try {
     const sid = safeId(id);
+    const binPath = path.join(DISK_DIR, sid + ".bin");
+    if (fs.existsSync(binPath)) totalBytes = Math.max(0, totalBytes - fs.statSync(binPath).size);
     fs.unlinkSync(path.join(DISK_DIR, sid + ".json"));
-  } catch {}
-  try {
-    const sid = safeId(id);
-    fs.unlinkSync(path.join(DISK_DIR, sid + ".bin"));
+    fs.unlinkSync(binPath);
   } catch {}
 }
 
