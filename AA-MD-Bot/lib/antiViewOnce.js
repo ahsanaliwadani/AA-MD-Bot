@@ -1,9 +1,9 @@
 // ============================================
-// AA MD Bot - Anti View Once (v4 - Stealth Complete)
+// AA MD Bot - Anti View Once (v4.1 - Stealth Fixed)
 // Developer: Ahsan Ali Wadani | AA Mods
 // Zero sender trace: no auto-reply, no reaction, no presence.
 // Auto-Reveal + Emoji Reply + Reaction + Manual + Anti-Revoke
-// + Search, Sender Filter, Size/MIME Badges & Digest Queue
+// + Same-Chat Fallback + Search, Sender Filter & Digest Queue
 // ============================================
 
 import fs from "fs";
@@ -20,7 +20,7 @@ const MAX_ENTRIES = 300;
 const MAX_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB RAM fallback cap
 const MAX_ITEM_BYTES = 64 * 1024 * 1024; // 64 MB per file
 const PROCESSED_MAX = 800;
-const DEFAULT_EMOJIS = ["👀", "🔓", "💠", "🔥"];
+const DEFAULT_EMOJIS = ["👀", "🔓", "💠", "🔥", "🫠"];
 
 const DISK_DIR = path.join(process.cwd(), "cache", "viewonce");
 try { fs.mkdirSync(DISK_DIR, { recursive: true }); } catch {}
@@ -185,6 +185,19 @@ async function waitForStored(id, tries = 10, step = 250) {
     if (i < tries) await sleep(step);
   }
   return null;
+}
+
+function getLatestInChat(chatJid) {
+  if (!chatJid) return null;
+  let bestId = null;
+  let bestMeta = null;
+  for (const [id, meta] of viewOnceStore.entries()) {
+    if (meta.chatJid === chatJid && (!bestMeta || (meta.timestamp || 0) > (bestMeta.timestamp || 0))) {
+      bestId = id;
+      bestMeta = meta;
+    }
+  }
+  return bestId ? (storeGet(bestId) || { ...bestMeta, msgId: bestId }) : null;
 }
 
 // ── Download with retry ──────────────────────────────────────────────────────
@@ -399,6 +412,22 @@ function hasConfiguredVvEmoji(text) {
   return input.some((e) => allowed.has(e));
 }
 
+function extractMsgText(message) {
+  if (!message) return "";
+  const m =
+    message?.ephemeralMessage?.message ||
+    message?.viewOnceMessage?.message ||
+    message?.viewOnceMessageV2?.message ||
+    message;
+  return (
+    m?.conversation ||
+    m?.extendedTextMessage?.text ||
+    m?.imageMessage?.caption ||
+    m?.videoMessage?.caption ||
+    ""
+  ).trim();
+}
+
 // ── Context Info ─────────────────────────────────────────────────────────────
 function extractContextInfo(m) {
   if (!m) return null;
@@ -422,7 +451,7 @@ function extractContextInfo(m) {
     }
   })(m, 0);
 
-  return found.find((c) => c?.stanzaId) || found[0] || null;
+  return found.find((c) => c?.stanzaId || c?.quotedStanzaId) || found[0] || null;
 }
 
 // ── Caption & Silent Delivery ────────────────────────────────────────────────
@@ -509,7 +538,7 @@ export async function flushDigestQueue(sock, sessionId) {
 // ── Main Capture + Silent Auto-Reveal ────────────────────────────────────────
 export async function handleViewOnceMessage(msg, sock, sessionId) {
   if (!msg?.message || !msg?.key?.id) return;
-  if (msg.key.fromMe) return; // never store or reveal our own messages
+  if (msg.key.fromMe) return;
 
   const msgId = msg.key.id;
   if (processed.has(msgId) || inflight.has(msgId)) return;
@@ -571,7 +600,6 @@ export async function handleViewOnceMessage(msg, sock, sessionId) {
     };
     storeAdd(msgId, entry);
 
-    // Strictly NO auto-reply or reaction to sender.
     const keywordMatch = hasCaptionKeyword(caption);
     if (!isAntiVOActive(sessionId, chatJid, inGroup) && !keywordMatch) return;
 
@@ -605,11 +633,7 @@ export async function handleReplyReveal(msg, sock, sessionId) {
   try {
     if (!msg?.key?.fromMe) return;
 
-    const msgText = (
-      msg.message?.conversation ||
-      msg.message?.extendedTextMessage?.text ||
-      ""
-    ).trim();
+    const msgText = extractMsgText(msg.message);
     if (!msgText) return;
 
     const voKeyword = safe(() => db.settings?.getValue("voKeyword"));
@@ -627,12 +651,15 @@ export async function handleReplyReveal(msg, sock, sessionId) {
 
     const ctxInfo = extractContextInfo(msg.message);
     const stanzaId = ctxInfo?.stanzaId || ctxInfo?.quotedStanzaId || null;
-    if (!stanzaId || !claim(`reply:${stanzaId}`)) return;
+    const chatJid = msg.key.remoteJid;
+    const claimKey = `reply:${stanzaId || chatJid}:${textBody}`;
+    if (!claim(claimKey)) return;
 
     const selfJid = getSelfJid(sock, sessionId);
     if (!selfJid) return;
 
-    const stored = storeGet(stanzaId) || (await waitForStored(stanzaId));
+    let stored = stanzaId ? (storeGet(stanzaId) || (await waitForStored(stanzaId, 6, 250))) : null;
+    if (!stored && chatJid) stored = getLatestInChat(chatJid);
     if (!stored) return;
 
     const trigger = isEmojiTrigger ? `emoji (${textBody})` : `keyword (${voKeyword})`;
@@ -655,9 +682,12 @@ export async function handleReactionReveal(msg, sock, sessionId) {
     if (!reactionEnabled || !emojiText || !hasConfiguredVvEmoji(emojiText)) return;
 
     const stanzaId = reaction.key?.id;
-    if (!stanzaId || !claim(`react:${stanzaId}`)) return;
+    const chatJid = reaction.key?.remoteJid || msg.key.remoteJid;
+    const claimKey = `react:${stanzaId || chatJid}:${emojiText}`;
+    if (!claim(claimKey)) return;
 
-    const stored = storeGet(stanzaId) || (await waitForStored(stanzaId));
+    let stored = stanzaId ? (storeGet(stanzaId) || (await waitForStored(stanzaId, 6, 250))) : null;
+    if (!stored && chatJid) stored = getLatestInChat(chatJid);
     if (!stored) return;
 
     const selfJid = getSelfJid(sock, sessionId);
@@ -690,12 +720,13 @@ export async function handleRevealByReply(msg, sock, sessionId) {
   try {
     const ctxInfo = extractContextInfo(msg?.message);
     const stanzaId = ctxInfo?.stanzaId || ctxInfo?.quotedStanzaId || null;
-    if (!stanzaId) return false;
+    const chatJid = msg?.key?.remoteJid;
 
-    const stored = storeGet(stanzaId) || (await waitForStored(stanzaId, 4));
+    let stored = stanzaId ? (storeGet(stanzaId) || (await waitForStored(stanzaId, 4, 250))) : null;
+    if (!stored && chatJid) stored = getLatestInChat(chatJid);
     if (!stored) return false;
 
-    const selfJid = getSelfJid(sock, sessionId || msg?.key?.remoteJid);
+    const selfJid = getSelfJid(sock, sessionId || chatJid);
     if (!selfJid) return false;
 
     const cap = buildCaption("View-Once Revealed", stored, { trigger: "reply-cmd" });
@@ -807,5 +838,5 @@ export function initViewOnce() {
   if (cleanupTimer) return;
   cleanupTimer = setInterval(cleanViewOnceStore, 60_000);
   cleanupTimer.unref?.();
-  logger.info("🕵️ AA MD Bot ViewOnce Engine v4 (Stealth) initialized");
+  logger.info("🕵️ AA MD Bot ViewOnce Engine v4.1 (Stealth Fixed) initialized");
 }
