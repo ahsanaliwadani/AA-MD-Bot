@@ -90,11 +90,10 @@ function getFromDisk(id) {
 
 function storeGet(id) {
   if (!id) return null;
-  const mem = storeGet(id);
-  if (mem && mem.buf) return mem;
+  const mem = viewOnceStore.get(id) || null;
   const disk = getFromDisk(id);
-  if (disk) return disk;
-  return null;
+  if (!disk?.buf) return null;
+  return mem ? { ...mem, ...disk } : disk;
 }
 
 function storeDelete(id) {
@@ -131,7 +130,7 @@ function storeAdd(id, entry) {
   const { buf, ...metaOnly } = entry;
   viewOnceStore.set(id, metaOnly);
   while (viewOnceStore.size > MAX_ENTRIES && viewOnceStore.size > 1) {
-    viewOnceStore.delete(viewOnceStore.keys().next().value);
+    storeDelete(viewOnceStore.keys().next().value);
   }
 }
 
@@ -252,6 +251,41 @@ function isOptEnabled(val) {
     return ["true", "on", "1", "enabled", "yes", "active"].includes(val.trim().toLowerCase());
   }
   return false;
+}
+
+// Consent is explicit and sender-controlled. Only opted-in senders' media is
+// downloaded or persisted. Both phone JIDs and LIDs are accepted as keys.
+function isSenderConsented(senderJid) {
+  if (!senderJid) return false;
+  const saved = safe(() => db.settings?.getValue("viewOnceConsent"));
+  const keys = Array.isArray(saved) ? saved : [];
+  const phone = getPhoneNum(senderJid);
+  return keys.includes(senderJid) || (!!phone && keys.includes(phone));
+}
+
+export function purgeViewOnceForSender(senderJid) {
+  if (!senderJid) return 0;
+  const phone = getPhoneNum(senderJid);
+  let removed = 0;
+  for (const [id, meta] of viewOnceStore.entries()) {
+    if (meta.senderJid === senderJid || (phone && getPhoneNum(meta.senderJid) === phone)) {
+      storeDelete(id);
+      removed++;
+    }
+  }
+  try {
+    for (const file of fs.readdirSync(DISK_DIR)) {
+      if (!file.endsWith(".json")) continue;
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(DISK_DIR, file), "utf8"));
+        if (meta.senderJid === senderJid || (phone && getPhoneNum(meta.senderJid) === phone)) {
+          storeDelete(file.slice(0, -5));
+          removed++;
+        }
+      } catch {}
+    }
+  } catch {}
+  return removed;
 }
 
 function toUserJid(value) {
@@ -450,6 +484,11 @@ export async function handleViewOnceMessage(msg, sock, sessionId) {
   const extracted = findMedia(msg.message, true);
   if (!extracted) return;
 
+  const chatJid = msg.key.remoteJid;
+  const inGroup = !!chatJid?.endsWith("@g.us");
+  const senderJid = resolveSender(msg.key);
+  if (!isSenderConsented(senderJid)) return;
+
   inflight.add(msgId);
   try {
     const { mediaMsg, isVid, isAudio, mime } = extracted;
@@ -472,9 +511,6 @@ export async function handleViewOnceMessage(msg, sock, sessionId) {
     processed.add(msgId);
     if (processed.size > PROCESSED_MAX) processed.delete(processed.values().next().value);
 
-    const chatJid = msg.key.remoteJid;
-    const inGroup = !!chatJid?.endsWith("@g.us");
-    const senderJid = resolveSender(msg.key);
     const num = senderJid.includes("@lid") ? null : getPhoneNum(senderJid);
     const phone = num ? formatPhone(num) : `LID:${getPhoneNum(senderJid) || "unknown"}`;
     const senderName =
@@ -538,12 +574,12 @@ export async function handleReplyReveal(msg, sock, sessionId) {
     );
     // emoji trigger only when the message is ONLY emoji(s) -> no false triggers on normal chat
     const isEmojiTrigger = isOnlyEmoji(textBody) && hasConfiguredVvEmoji(textBody);
-    if (!hasKeyword && !isEmojiTrigger) return;
+    const replyEmojiEnabled = safe(() => db.settings?.getValue("emojiReplyRevealEnabled") ?? db.settings?.getValue("emojiRevealEnabled")) !== false;
+    if ((!hasKeyword && !isEmojiTrigger) || (isEmojiTrigger && !replyEmojiEnabled)) return;
 
     const ctxInfo = extractContextInfo(msg.message);
     const stanzaId = ctxInfo?.stanzaId || ctxInfo?.quotedStanzaId || null;
-    const quotedMsg = ctxInfo?.quotedMessage || null;
-    if (!stanzaId && !quotedMsg) return;
+    if (!stanzaId) return;
 
     if (!claim(`reply:${stanzaId || msg.key.id}`)) return;
 
@@ -552,23 +588,11 @@ export async function handleReplyReveal(msg, sock, sessionId) {
 
     const trigger = isEmojiTrigger ? `emoji (${textBody})` : `keyword (${voKeyword})`;
 
-    // 1) fast path: already in memory
-    let stored = stanzaId ? storeGet(stanzaId) : null;
-
-    // 2) direct download from the quoted message
-    if (!stored && quotedMsg) {
-      const ex = findMedia(quotedMsg, false);
-      if (ex) {
-        try {
-          const buf = await downloadBuffer(ex.mediaMsg, mediaType(ex.isVid, ex.isAudio), 2);
-          stored = { buf, mime: ex.mime, isVid: ex.isVid, isAudio: ex.isAudio, ptt: !!ex.mediaMsg.ptt };
-        } catch {}
-      }
-    }
-
-    // 3) wait a little - the original may still be downloading
-    if (!stored && stanzaId) stored = await waitForStored(stanzaId);
-    if (!stored) return;
+    // Only consented media from our cache can be revealed. Never download the
+    // quoted payload directly, because that would bypass the sender's opt-in.
+    let stored = storeGet(stanzaId);
+    if (!stored) stored = await waitForStored(stanzaId);
+    if (!stored || !isSenderConsented(stored.senderJid)) return;
 
     const cap = buildCaption("View-Once Revealed", infoFromStored(stored, { trigger }));
     await sendStored(sock, selfJid, stored, cap);
@@ -582,7 +606,7 @@ export async function handleManualReveal(msgId, sock, chatJid) {
   try {
     if (!msgId || !chatJid) return;
     const stored = storeGet(msgId);
-    if (!stored) {
+    if (!stored || !isSenderConsented(stored.senderJid)) {
       await sock.sendMessage(chatJid, { text: `⚠️ No stored view-once media found for ID: ${msgId}` }).catch(() => {});
       return;
     }
@@ -603,14 +627,15 @@ export async function handleReactionReveal(msg, sock, sessionId) {
     if (!msg?.key?.fromMe) return;
 
     const emojiText = reaction.text || "";
-    if (!emojiText || !hasConfiguredVvEmoji(emojiText)) return;
+    const reactionEnabled = safe(() => db.settings?.getValue("emojiReactionRevealEnabled") ?? db.settings?.getValue("emojiRevealEnabled")) !== false;
+    if (!reactionEnabled || !emojiText || !hasConfiguredVvEmoji(emojiText)) return;
 
     const stanzaId = reaction.key?.id;
     if (!stanzaId) return;
     if (!claim(`react:${stanzaId}`)) return;
 
     const stored = storeGet(stanzaId) || (await waitForStored(stanzaId));
-    if (!stored) return;
+    if (!stored || !isSenderConsented(stored.senderJid)) return;
 
     const selfJid = getSelfJid(sock, sessionId);
     if (!selfJid) return;
@@ -633,7 +658,7 @@ export async function handleRevealByReply(msg, sock, sessionId) {
     if (!stanzaId) return false;
 
     const stored = storeGet(stanzaId) || (await waitForStored(stanzaId, 4));
-    if (!stored) return false;
+    if (!stored || !isSenderConsented(stored.senderJid)) return false;
 
     const selfJid = getSelfJid(sock, sessionId || msg?.key?.remoteJid);
     if (!selfJid) return false;
