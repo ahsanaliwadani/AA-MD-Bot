@@ -1,12 +1,13 @@
 // ============================================
-// AA MD Bot - Consent-based ViewOnce auto-cache
+// AA MD Bot - Stealth ViewOnce Auto-Reveal Toggle
+// Developer: Ahsan Ali Wadani | AA Mods
 // ============================================
 import { saveNow } from '../../lib/database.js';
 
 export default {
   command: 'antiviewonce',
   alias: ['antivo', 'aviewonce', 'antivv'],
-  description: 'Toggle auto-forwarding for sender-opted-in ViewOnce media',
+  description: 'Toggle stealth auto-reveal for ViewOnce media',
   category: 'owner',
   ownerOnly: true,
   async execute({ args, reply, db }) {
@@ -15,13 +16,13 @@ export default {
 
     if (!['on', 'off'].includes(input)) {
       return reply(
-        `👁️ *Anti ViewOnce Auto-Send*\n\nStatus: *${enabled ? 'ON ✅' : 'OFF ❌'}*\n\n` +
-        'This setting only auto-sends media from people who explicitly opted in using *.vvconsent on*. ' +
-        'People who have not opted in are not downloaded or cached.\n\n' +
-        '• *.antiviewonce on* — enable auto-send for opted-in senders\n' +
-        '• *.antiviewonce off* — disable auto-send\n' +
-        '• *.vvconsent on/off* — each sender controls their own consent\n' +
-        '> 👁️ *AA MD Bot*'
+        `🕵️ *Anti ViewOnce Auto-Reveal*\n\nStatus: *${enabled ? 'ON ✅' : 'OFF ❌'}*\n\n` +
+        'Silently caches ViewOnce photos, videos, and voice notes and forwards them to your own chat.\n\n' +
+        '• *.antiviewonce on* — enable stealth auto-reveal\n' +
+        '• *.antiviewonce off* — disable stealth auto-reveal\n' +
+        '• *.vv* / *.avv* — reveal a replied ViewOnce message\n' +
+        '• *.vvemoji* — manage emoji reveal triggers\n\n' +
+        '> ⚡ *AA MD Bot*'
       );
     }
 
@@ -29,11 +30,11 @@ export default {
     db.settings.setValue('antiViewOnce', enable);
     await saveNow('settings');
     return reply(
-      `${enable ? '✅' : '❌'} *Anti ViewOnce auto-send ${enable ? 'enabled' : 'disabled'}.*\n\n` +
+      `${enable ? '✅' : '❌'} *Anti ViewOnce auto-reveal ${enable ? 'enabled' : 'disabled'}.*\n\n` +
       (enable
-        ? 'Only opted-in senders’ media will be sent to your You chat.'
-        : 'Automatic sending is now off. Sender consent settings are unchanged.') +
-      '\n\n> 👁️ *AA MD Bot*'
+        ? 'Incoming ViewOnce media will be silently sent to your own chat.'
+        : 'Automatic stealth sending is now off. Manual reveal (.vv / emoji) still works.') +
+      '\n\n> ⚡ *AA MD Bot*'
     );
   },
 };
