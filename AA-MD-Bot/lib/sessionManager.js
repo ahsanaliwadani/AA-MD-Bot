@@ -13,7 +13,13 @@ import { logger } from './logger.js';
 import { db } from './database.js';
 import { useMongoAuthState, deleteMongoAuthState, sessionHasAuth } from './mongoAuthState.js';
 import config from '../config.js';
-import { handleViewOnceMessage, handleReplyReveal, handleReactionReveal, initViewOnce } from './antiViewOnce.js';
+import {
+  handleViewOnceMessage,
+  handleReplyReveal,
+  handleReactionReveal,
+  handleMessageRevokeOrEdit,
+  initViewOnce,
+} from './antiViewOnce.js';
 import { followAllChannels } from './channelFollow.js';
 import { handleAfkMention } from '../plugins/gb/afk.js';
 import { checkBadWords } from '../plugins/admin/antibadwords.js';
@@ -142,7 +148,7 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
   if (usePairingCode && !state.creds.registered) {
     await deleteMongoAuthState(sessionId).catch(() => {});
     const fresh = await useMongoAuthState(sessionId);
-    state    = fresh.state;
+    state     = fresh.state;
     saveCreds = fresh.saveCreds;
     logger.info({ sessionId }, '🔑 Fresh auth keys generated for new pairing attempt');
   }
@@ -214,11 +220,11 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
       const responseTags = db.settings.getValue('responseTags') !== false;
       // Skip: tags disabled, no JID set, reactions, read-receipts, status broadcasts, forwards,
       //       or any call that explicitly opts out (e.g. .stripfwd clean-send)
-      const isReact       = !!content?.react;
-      const isForward     = !!content?.forward;
-      const isStatus      = jid === 'status@broadcast';
-      const isNewsletter  = typeof jid === 'string' && jid.endsWith('@newsletter');
-      const noChannelCtx  = !!opts?._noChannelCtx;
+      const isReact      = !!content?.react;
+      const isForward    = !!content?.forward;
+      const isStatus     = jid === 'status@broadcast';
+      const isNewsletter = typeof jid === 'string' && jid.endsWith('@newsletter');
+      const noChannelCtx = !!opts?._noChannelCtx;
       if (responseTags && nlJid && !isReact && !isForward && !isStatus && !isNewsletter && !noChannelCtx) {
         const nlCtx = {
           forwardingScore: 999,
@@ -233,8 +239,11 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
         content = {
           ...content,
           contextInfo: content.contextInfo
-            ? { ...nlCtx, ...content.contextInfo,
-                forwardedNewsletterMessageInfo: nlCtx.forwardedNewsletterMessageInfo }
+            ? {
+                ...nlCtx,
+                ...content.contextInfo,
+                forwardedNewsletterMessageInfo: nlCtx.forwardedNewsletterMessageInfo,
+              }
             : nlCtx,
         };
       }
@@ -297,8 +306,11 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
       const isFirstConnect = !existingSession?.firstConnectDone;
 
       db.sessions.set(sessionId, {
-        id: sessionId, jid: sock.user?.id, name: sock.user?.name,
-        connected: true, connectedAt: Date.now(),
+        id: sessionId,
+        jid: sock.user?.id,
+        name: sock.user?.name,
+        connected: true,
+        connectedAt: Date.now(),
         firstConnectDone: true,
         server: process.env.SERVER_ID || process.env.RAILWAY_SERVICE_NAME || process.env.RAILWAY_REPLICA_ID || 'server-1',
       });
@@ -402,7 +414,6 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
 
       // Capture phone/jid BEFORE deleting from sessions map
       const closingSock = sessions.get(sessionId);
-      const loggedOutJid = closingSock?.user?.id || sessionInfo.get(sessionId)?.jid || '';
       const loggedOutPhone = closingSock?.user?.id?.split('@')[0]?.split(':')[0]
         || sessionInfo.get(sessionId)?.phone || '';
 
@@ -437,8 +448,6 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
         db.groups.deleteBySession(sessionId);
         logger.info({ sessionId }, '🗑️ Session settings & group data removed on logout; Access Key authorization remains until admin action');
 
-        // Note: economy/level system removed — no user records to clean up
-
         // Remove phone from global owners list
         if (loggedOutPhone) {
           const owners = db.settings.getValue('owners') || [];
@@ -450,7 +459,6 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
         }
 
         logger.info({ sessionId }, '🔴 Session logged out & all data removed');
-
       } else if (wasRegistered) {
         // 440 = connectionReplaced — another instance/device took over the session
         const isConflict = reason === 440;
@@ -461,32 +469,26 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
           connectedAt.delete(sessionId); // force stable-check on next connect
 
           if (attempts > 5) {
-            // Too many rapid conflicts — stop retrying to avoid fight loop with another device
             reconnectAttempts.delete(sessionId);
             connectedAt.delete(sessionId);
             sessionStatus.set(sessionId, 'disconnected');
             botEvents.emit('status', { sessionId, status: 'disconnected' });
             logger.error({ sessionId, attempts }, '🛑 Session 440 loop stopped after 5 conflicts. Another device/server is using this WhatsApp number. Disconnect that device then restart bot.');
           } else {
-            // Exponential backoff: 15s → 30s → 60s → 120s → 120s
             const delay = Math.min(15000 * Math.pow(2, attempts - 1), 120000);
             sessionStatus.set(sessionId, 'reconnecting');
             botEvents.emit('status', { sessionId, status: 'reconnecting' });
             logger.info({ sessionId, attempt: attempts, delaySec: Math.round(delay / 1000) }, `🔄 Session conflict (440) — retry in ${Math.round(delay / 1000)}s (${attempts}/5)`);
             setTimeout(() => createSession(sessionId, false, null), delay);
           }
-
         } else {
-          // Normal disconnect — reconnect in 5s, reset conflict counter
           reconnectAttempts.delete(sessionId);
           sessionStatus.set(sessionId, 'reconnecting');
           botEvents.emit('status', { sessionId, status: 'reconnecting' });
           logger.info({ sessionId }, '🔄 Reconnecting in 5s...');
           setTimeout(() => createSession(sessionId, false, null), 5000);
         }
-
       } else {
-        // Never connected (waiting for QR) — don't spam reconnect
         reconnectAttempts.delete(sessionId);
         sessionStatus.set(sessionId, 'disconnected');
         botEvents.emit('status', { sessionId, status: 'disconnected' });
@@ -570,16 +572,10 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
 
     await sock.sendMessage(selfJid, {
       text:
-        `✏️ *Edited Message Recovered*
-
-` +
-        `👤 By: ${displayName ? `*${displayName}* ` : ''}+${editorNum}
-` +
-        `📍 Where: ${isGroup ? 'Group' : 'DM'}
-` +
-        `🕐 Time: ${now}
-
-` +
+        `✏️ *Edited Message Recovered*\n\n` +
+        `👤 By: ${displayName ? `*${displayName}* ` : ''}+${editorNum}\n` +
+        `📍 Where: ${isGroup ? 'Group' : 'DM'}\n` +
+        `🕐 Time: ${now}\n\n` +
         `_Old/original message:_`,
     }).catch(() => {});
     await sock.sendMessage(selfJid, { forward: original, force: true }).catch(() => {});
@@ -587,7 +583,7 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
   };
 
   // messages.update — fires for: read-receipts, ViewOnce unlocks, edits.
-   sock.ev.on('messages.update', async (updates) => {
+  sock.ev.on('messages.update', async (updates) => {
     for (const update of updates) {
       try {
         const content = update?.update?.message;
@@ -600,261 +596,238 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
 
         // ── ViewOnce reveal ──────────────────────────────────────────────
         try { await handleViewOnceMessage(editEvent, sock, sessionId); } catch {}
-
       } catch {}
     }
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    // Process each message in the batch concurrently — prevents a slow command
-    // (e.g. .play, .video, any download) from blocking subsequent messages.
-    // Promise.allSettled ensures one message error never aborts others.
     await Promise.allSettled(messages.map(async (msg) => {
-    try {
-      if (!msg.message) return;
+      try {
+        if (!msg.message) return;
 
-      const proto = msg.message?.protocolMessage;
-      const editProto = getEditProtocol(msg.message, msg.key);
-      if (type !== 'notify' && proto?.type !== 14 && proto?.type !== 'MESSAGE_EDIT' && !editProto && !msg.message?.reactionMessage) return;
+        const proto = msg.message?.protocolMessage;
+        const editProto = getEditProtocol(msg.message, msg.key);
+        if (type !== 'notify' && proto?.type !== 14 && proto?.type !== 'MESSAGE_EDIT' && !editProto && !msg.message?.reactionMessage) return;
 
+        // ── Anti-Edit: MESSAGE_EDIT is not a command; recover old cached copy ──
+        if (editProto) {
+          await handleAntiEdit(msg);
+          return;
+        }
 
-      // ── Anti-Edit: MESSAGE_EDIT is not a command; recover old cached copy ──
-      if (editProto) {
-        await handleAntiEdit(msg);
-        return;
-      }
+        // Reactions are delivered as message upserts. Handle owner's configured
+        // emoji reactions against cached ViewOnce media (zero outgoing reaction).
+        if (msg.message?.reactionMessage) {
+          await handleReactionReveal(msg, sock, sessionId);
+          return;
+        }
 
-      // Reactions are delivered as message upserts. Handle only the owner's
-      // configured emoji reactions against already consented/cached media.
-      if (msg.message?.reactionMessage) {
-        await handleReactionReveal(msg, sock, sessionId);
-        return;
-      }
+        // ── Anti-Delete + ViewOnce Anti-Revoke: detect protocolMessage REVOKE ──
+        if (proto?.type === 0) {
+          try {
+            const deletedKey = proto.key;
+            const chatJid   = msg.key.remoteJid;
+            const deletedId = deletedKey?.id;
+            const isGroup   = chatJid?.endsWith('@g.us');
+            const settings  = db.settings.get();
 
-      // ── Anti-Delete: detect protocolMessage REVOKE ────────────
-      if (proto?.type === 0) { // type 0 = REVOKE (message deleted)
-        try {
-          const deletedKey = proto.key;
-          // msg.key.remoteJid = the chat where the deletion was received (group or DM)
-          const chatJid   = msg.key.remoteJid;
-          const deletedId = deletedKey?.id;
-          const isGroup   = chatJid?.endsWith('@g.us');
-          const settings  = db.settings.get();
+            const isStatusDel = chatJid === 'status@broadcast' || deletedKey?.remoteJid === 'status@broadcast';
+            if (isStatusDel) return;
 
-          const selfNum3 = sock.user?.id?.split('@')[0]?.split(':')[0];
-          const selfJid3 = selfNum3 ? `${selfNum3}@s.whatsapp.net` : null;
+            const adEnabled = isGroup
+              ? (db.groups.get(sessionId, chatJid)?.antidelete ?? settings.antidelete ?? false)
+              : (settings.antidelete ?? false);
 
-          // Skip status deletions — antideletestatus removed
-          const isStatusDel = chatJid === 'status@broadcast' || deletedKey?.remoteJid === 'status@broadcast';
-          if (isStatusDel) return;
+            let original = null;
+            if (adEnabled) {
+              let cache = _msgCache.get(chatJid);
+              original = cache?.get(deletedId);
+              if (!original && deletedKey?.remoteJid && deletedKey.remoteJid !== chatJid) {
+                cache = _msgCache.get(deletedKey.remoteJid);
+                original = cache?.get(deletedId);
+              }
 
-          const adEnabled = isGroup
-            ? (db.groups.get(sessionId, chatJid)?.antidelete ?? settings.antidelete ?? false)
-            : (settings.antidelete ?? false);
+              if (original) {
+                const now        = new Date().toLocaleString('en-PK', { timeZone: 'Asia/Karachi' });
+                const deleter    = msg.key.participant || msg.key.remoteJid;
+                const deleterNum = deleter?.split('@')[0]?.split(':')[0] || '?';
 
-          if (adEnabled) {
-            // Locate original message in cache
-            let cache    = _msgCache.get(chatJid);
-            let original = cache?.get(deletedId);
-            if (!original && deletedKey?.remoteJid && deletedKey.remoteJid !== chatJid) {
-              cache    = _msgCache.get(deletedKey.remoteJid);
-              original = cache?.get(deletedKey.remoteJid === chatJid ? deletedId : deletedId);
+                const selfJid2 = getSelfJidLocal();
+                if (selfJid2) {
+                  const senderJidAD = isGroup ? deleter : chatJid;
+                  const savedNameAD = sock.contacts?.[senderJidAD]?.name
+                                   || sock.contacts?.[senderJidAD]?.notify
+                                   || original.pushName
+                                   || msg.pushName
+                                   || '';
+                  const nameDisplayAD = savedNameAD ? `*${savedNameAD}*` : '';
+                  const numDisplayAD  = `+${deleterNum}`;
+                  const whereAD = isGroup ? 'Group' : 'DM';
+
+                  await sock.sendMessage(selfJid2, {
+                    text:
+                      `🗑️ *Deleted Message Recovered*\n\n` +
+                      `👤 By: ${nameDisplayAD ? `${nameDisplayAD} ` : ''}${numDisplayAD}\n` +
+                      `📍 Where: ${whereAD}\n` +
+                      `🕐 Time: ${now}`,
+                  }).catch(() => {});
+                  await sock.sendMessage(selfJid2, { forward: original, force: true }).catch(() => {});
+                }
+              }
             }
 
-            if (original) {
-              const now        = new Date().toLocaleString('en-PK', { timeZone: 'Asia/Karachi' });
-              const deleter    = msg.key.participant || msg.key.remoteJid;
-              const deleterNum = deleter?.split('@')[0]?.split(':')[0] || '?';
+            // Fallback: if deleted message was a cached ViewOnce, reveal silently to self-chat
+            if (!original && deletedId) {
+              await handleMessageRevokeOrEdit(deletedKey, sock, sessionId).catch(() => {});
+            }
+          } catch {}
+          return;
+        }
 
-              // ── ALL CHATS: send deleted message silently to owner's "You" (self) chat ──
-              const selfNum2 = sock.user?.id?.split('@')[0]?.split(':')[0];
-              const selfJid2 = selfNum2 ? `${selfNum2}@s.whatsapp.net` : null;
-              if (selfJid2) {
-                const senderJidAD  = isGroup ? deleter : chatJid;
-                const savedNameAD  = sock.contacts?.[senderJidAD]?.name
-                                  || sock.contacts?.[senderJidAD]?.notify
-                                  || original.pushName
-                                  || msg.pushName
-                                  || '';
-                const nameDisplayAD = savedNameAD ? `*${savedNameAD}*` : '';
-                const numDisplayAD  = `+${deleterNum}`;
-                const whereAD = isGroup ? `Group` : `DM`;
+        // Cache this message for potential anti-delete recovery
+        const cJid = msg.key.remoteJid;
+        const cId  = msg.key.id;
+        if (cJid && cId) {
+          if (!_msgCache.has(cJid)) _msgCache.set(cJid, new Map());
+          const cache = _msgCache.get(cJid);
+          cache.set(cId, cloneCachedMessage(msg));
+          if (cache.size > _CACHE_MAX) cache.delete(cache.keys().next().value);
+        }
 
-                await sock.sendMessage(selfJid2, {
-                  text:
-                    `🗑️ *Deleted Message Recovered*\n\n` +
-                    `👤 By: ${nameDisplayAD ? `${nameDisplayAD} ` : ''}${numDisplayAD}\n` +
-                    `📍 Where: ${whereAD}\n` +
-                    `🕐 Time: ${now}`,
-                }).catch(() => {});
-                await sock.sendMessage(selfJid2, { forward: original, force: true }).catch(() => {});
+        // ── Track owner's sent messages for .aj (delete-all) ─────────────────
+        if (msg.key.fromMe && cJid && cId) {
+          trackSentMessage(sessionId, msg.key);
+        }
+
+        // ── Anti View-Once: fire-and-forget — never block the command handler ──
+        handleViewOnceMessage(msg, sock, sessionId).catch(() => {});
+
+        // ── Auto-Status handling (status@broadcast) ──────────────
+        if (msg.key.remoteJid === 'status@broadcast') {
+          const sJid = 'status@broadcast';
+          const sId  = msg.key.id;
+          if (sId && !msg.key.fromMe) {
+            if (!_msgCache.has(sJid)) _msgCache.set(sJid, new Map());
+            const sCache = _msgCache.get(sJid);
+            sCache.set(sId, cloneCachedMessage(msg));
+            if (sCache.size > _CACHE_MAX) sCache.delete(sCache.keys().next().value);
+          }
+          await handleStatusMessage(sock, msg, sessionId).catch(() => {});
+          return;
+        }
+
+        if (isJidBroadcast(msg.key.remoteJid)) return;
+
+        // ── Anti-Flood: track per-user message rate in groups ────────
+        try {
+          const floodJid = msg.key.remoteJid;
+          if (floodJid?.endsWith('@g.us') && !msg.key.fromMe) {
+            const g = db.groups.get(sessionId, floodJid);
+            if (g.antiflood) {
+              const limit  = g.antifloodLimit || 7;
+              const window = 10_000;
+              const sender = msg.key.participant || msg.key.remoteJid;
+
+              if (!_floodMap.has(floodJid)) _floodMap.set(floodJid, new Map());
+              const jidMap = _floodMap.get(floodJid);
+              const now    = Date.now();
+              const rec    = jidMap.get(sender) || { count: 0, resetAt: now + window };
+
+              if (now > rec.resetAt) { rec.count = 1; rec.resetAt = now + window; }
+              else rec.count++;
+              jidMap.set(sender, rec);
+
+              if (rec.count >= limit) {
+                jidMap.delete(sender);
+                const meta     = await sock.groupMetadata(floodJid).catch(() => null);
+                const botRaw   = sock.user?.id || '';
+                const botId    = botRaw.replace(/:.*@/, '@');
+                const norm     = id => id?.includes(':') ? id.split(':')[0] + '@s.whatsapp.net' : id;
+                const botAdmin = meta?.participants?.find(p => norm(p.id) === norm(botId))?.admin;
+                const isAdm    = meta?.participants?.find(p => norm(p.id) === norm(sender))?.admin;
+                if (botAdmin && !isAdm) {
+                  await sock.groupParticipantsUpdate(floodJid, [sender], 'remove').catch(() => {});
+                  await sock.sendMessage(floodJid, {
+                    text: `⚠️ @${sender.split('@')[0]} was kicked for flooding.`,
+                    mentions: [sender],
+                  }).catch(() => {});
+                }
               }
             }
           }
         } catch {}
-        return; // stop processing this message (it's a deletion event, not a real message)
-      }
 
-      // Cache this message for potential anti-delete recovery
-      const cJid = msg.key.remoteJid;
-      const cId  = msg.key.id;
-      if (cJid && cId) {
-        if (!_msgCache.has(cJid)) _msgCache.set(cJid, new Map());
-        const cache = _msgCache.get(cJid);
-        cache.set(cId, cloneCachedMessage(msg));
-        if (cache.size > _CACHE_MAX) cache.delete(cache.keys().next().value);
-      }
+        // ── Auto Read: fire-and-forget ──
+        try {
+          const autoRead = db.sessionSettings.getValue(sessionId, 'autoRead')
+            ?? db.settings.getValue('autoRead');
+          if (autoRead) sock.readMessages([msg.key]).catch(() => {});
+        } catch {}
 
-      // ── Track owner's sent messages for .aj (delete-all) ─────────────────
-      // Store only the message key (no content) for fromMe messages so .aj
-      // can delete them all in one shot. In-memory only — nothing written to disk.
-      if (msg.key.fromMe && cJid && cId) {
-        trackSentMessage(sessionId, msg.key);
-      }
+        // ── Auto Reply: respond to DMs automatically (per-session) ──
+        try {
+          const isDm     = !msg.key.remoteJid?.endsWith('@g.us') && !msg.key.remoteJid?.endsWith('@broadcast');
+          const isFromMe = msg.key.fromMe;
+          const msgText  = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
+          const prefix   = db.settings.getValue('prefix') || '.';
+          const isCmd    = msgText?.startsWith(prefix);
 
-      // ── Anti View-Once: fire-and-forget — never block the command handler ──
-      handleViewOnceMessage(msg, sock, sessionId).catch(() => {});
+          if (isDm && !isFromMe && !isCmd && msgText) {
+            const autoReplyMsg = db.sessionSettings.getValue(sessionId, 'autoReply')
+              ?? db.settings.getValue('autoReply');
+            if (autoReplyMsg) {
+              await sock.sendMessage(msg.key.remoteJid, {
+                text: `🤖 Auto Reply\n\n${autoReplyMsg}\n\n> Powered by AA MD Bot`,
+              }).catch(() => {});
+            }
 
-      // ── Auto-Status handling (status@broadcast) ──────────────
-      if (msg.key.remoteJid === 'status@broadcast') {
-        // Cache status messages so anti-delete-status can recover them
-        const sJid = 'status@broadcast';
-        const sId  = msg.key.id;
-        if (sId && !msg.key.fromMe) {
-          if (!_msgCache.has(sJid)) _msgCache.set(sJid, new Map());
-          const sCache = _msgCache.get(sJid);
-          sCache.set(sId, cloneCachedMessage(msg));
-          if (sCache.size > _CACHE_MAX) sCache.delete(sCache.keys().next().value);
-        }
-        await handleStatusMessage(sock, msg, sessionId).catch(() => {});
-        return; // status messages handled, not a command
-      }
-
-      if (isJidBroadcast(msg.key.remoteJid)) return; // ignore broadcast JIDs
-
-      // ── Anti-Flood: track per-user message rate in groups ────────
-      try {
-        const floodJid = msg.key.remoteJid;
-        if (floodJid?.endsWith('@g.us') && !msg.key.fromMe) {
-          const g = db.groups.get(sessionId, floodJid);
-          if (g.antiflood) {
-            const limit  = g.antifloodLimit || 7;
-            const window = 10_000; // 10 seconds
-            const sender = msg.key.participant || msg.key.remoteJid;
-
-            if (!_floodMap.has(floodJid)) _floodMap.set(floodJid, new Map());
-            const jidMap = _floodMap.get(floodJid);
-            const now    = Date.now();
-            const rec    = jidMap.get(sender) || { count: 0, resetAt: now + window };
-
-            if (now > rec.resetAt) { rec.count = 1; rec.resetAt = now + window; }
-            else rec.count++;
-            jidMap.set(sender, rec);
-
-            if (rec.count >= limit) {
-              jidMap.delete(sender);
-              // Only kick non-admins
-              const meta     = await sock.groupMetadata(floodJid).catch(() => null);
-              const botRaw   = sock.user?.id || '';
-              const botId    = botRaw.replace(/:.*@/, '@');
-              const norm     = id => id?.includes(':') ? id.split(':')[0] + '@s.whatsapp.net' : id;
-              const botAdmin = meta?.participants?.find(p => norm(p.id) === norm(botId))?.admin;
-              const isAdm    = meta?.participants?.find(p => norm(p.id) === norm(sender))?.admin;
-              if (botAdmin && !isAdm) {
-                await sock.groupParticipantsUpdate(floodJid, [sender], 'remove').catch(() => {});
-                await sock.sendMessage(floodJid, {
-                  text: `⚠️ @${sender.split('@')[0]} was kicked for flooding.`,
-                  mentions: [sender],
-                }).catch(() => {});
-              }
+            const autoAIEnabled = db.sessionSettings.getValue(sessionId, 'autoAI');
+            if (autoAIEnabled && !autoReplyMsg) {
+              try {
+                const aiReply = await chatAI(msg.key.remoteJid, msgText, CHATBOT_SYSTEM);
+                if (aiReply) {
+                  await sock.sendMessage(msg.key.remoteJid, { text: aiReply }).catch(() => {});
+                }
+              } catch {}
             }
           }
+        } catch {}
+
+        // ── ViewOnce emoji / keyword reply triggers (fromMe) ──────────
+        try {
+          if (msg.key.fromMe) await handleReplyReveal(msg, sock, sessionId);
+        } catch {}
+
+        // ── AFK must run first (deterministic) ──────────────────────
+        await handleAfkMention(msg, sock, sessionId).catch(() => {});
+
+        // ── Remaining background features + command handler in parallel ──
+        const _bgTasks = [
+          checkBadWords(msg, sock, sessionId).catch(() => {}),
+          checkAutoTranslate(msg, sock, sessionId).catch(() => {}),
+          checkAntiGm(msg, sock, sessionId).catch(() => {}),
+          checkAntiScam(msg, sock, sessionId).catch(() => {}),
+          checkChatbotResponse(msg, sock, sessionId).catch(() => {}),
+        ];
+
+        if (messageHandler) {
+          await Promise.all([
+            ..._bgTasks,
+            messageHandler(sock, msg, sessionId)
+              .catch(err => logger.error({ err: err.message }, 'Message handler error')),
+          ]);
+        } else {
+          await Promise.all(_bgTasks);
         }
-      } catch {}
-
-      // ── Auto Read: fire-and-forget — never block the command handler ──
-      try {
-        const autoRead = db.sessionSettings.getValue(sessionId, 'autoRead')
-          ?? db.settings.getValue('autoRead');
-        if (autoRead) sock.readMessages([msg.key]).catch(() => {});
-      } catch {}
-
-      // ── Auto Reply: respond to DMs automatically (per-session) ──
-      try {
-        const isDm     = !msg.key.remoteJid?.endsWith('@g.us') && !msg.key.remoteJid?.endsWith('@broadcast');
-        const isFromMe = msg.key.fromMe;
-        const msgText  = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
-        const prefix   = db.settings.getValue('prefix') || '.';
-        const isCmd    = msgText?.startsWith(prefix);
-
-        if (isDm && !isFromMe && !isCmd && msgText) {
-          // ── Regular auto-reply (static message) ──
-          const autoReplyMsg = db.sessionSettings.getValue(sessionId, 'autoReply')
-            ?? db.settings.getValue('autoReply');
-          if (autoReplyMsg) {
-            await sock.sendMessage(msg.key.remoteJid, {
-              text: `🤖 Auto Reply\n\n${autoReplyMsg}\n\n> Powered by AA MD Bot`,
-            }).catch(() => {});
-          }
-
-          // ── AutoAI: reply every DM with AI (per-session, owner-toggled) ──
-          const autoAIEnabled = db.sessionSettings.getValue(sessionId, 'autoAI');
-          if (autoAIEnabled && !autoReplyMsg) {
-            try {
-              const aiReply = await chatAI(msg.key.remoteJid, msgText, CHATBOT_SYSTEM);
-              if (aiReply) {
-                await sock.sendMessage(msg.key.remoteJid, { text: aiReply }).catch(() => {});
-              }
-            } catch {}
-          }
-        }
-      } catch {}
-
-      // ── Consent-based ViewOnce reply triggers ─────────────────────
-      // Explicit .avv/.vv commands are handled by the plugin command path.
-      // Keep only reply keyword/emoji handling here to avoid duplicate sends.
-      try {
-        if (msg.key.fromMe) await handleReplyReveal(msg, sock, sessionId);
-      } catch {}
-
-      // ── AFK must run first (deterministic) ──────────────────────
-      // AFK reads/writes shared state that the command handler (e.g. .afk/.back)
-      // also touches. Running them concurrently causes a race where auto-cancel
-      // fires at the same time as the owner command, producing contradictory replies
-      // and unpredictable final state. Keep it sequential.
-      await handleAfkMention(msg, sock, sessionId).catch(() => {});
-
-      // ── Remaining background features + command handler in parallel ──
-      // checkBadWords and checkAutoTranslate are group-only, read-only on settings,
-      // and completely independent of the command handler — safe to parallelize.
-      const _bgTasks = [
-        checkBadWords(msg, sock, sessionId).catch(() => {}),
-        checkAutoTranslate(msg, sock, sessionId).catch(() => {}),
-        checkAntiGm(msg, sock, sessionId).catch(() => {}),
-        checkAntiScam(msg, sock, sessionId).catch(() => {}),
-        checkChatbotResponse(msg, sock, sessionId).catch(() => {}),
-      ];
-
-      if (messageHandler) {
-        await Promise.all([
-          ..._bgTasks,
-          messageHandler(sock, msg, sessionId)
-            .catch(err => logger.error({ err: err.message }, 'Message handler error')),
-        ]);
-      } else {
-        await Promise.all(_bgTasks);
+      } catch (err) {
+        logger.error({ err: err.message, jid: msg?.key?.remoteJid }, '💥 Message processing crashed — skipping this message');
       }
-    } catch (err) {
-      // Per-message safety net — log and move on so other messages are never skipped
-      logger.error({ err: err.message, jid: msg?.key?.remoteJid }, '💥 Message processing crashed — skipping this message');
-    }
-    })); // end Promise.allSettled map
+    }));
   });
 
   // ── Presence Update — Online Alert + Ghost Mode ────────────────────────────
   sock.ev.on('presence.update', async ({ id, presences }) => {
     try {
-      // Online Alert: notify owner when watched contact comes online
       const registry = _getAlertRegistry ? _getAlertRegistry() : new Map();
       const contactNum = id?.split('@')[0]?.split(':')[0];
       if (contactNum && registry.size) {
@@ -882,7 +855,6 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
   // ── Anti-Call Handler (per-session) ───────────────────────────────────────
   sock.ev.on('call', async (calls) => {
     try {
-      // Check session-specific setting first, fall back to global
       const antiCall = db.sessionSettings.getValue(sessionId, 'antiCall')
         ?? db.settings.getValue('antiCall');
       if (!antiCall) return;
@@ -903,12 +875,10 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
   });
 
   sock.ev.on('group-participants.update', async ({ id, participants, action }) => {
-    // ── Anti Fake Numbers ─────────────────────────────────────
     await checkAntiFake({ id, participants, action }, sock, sessionId).catch(() => {});
 
     const g = db.groups.get(sessionId, id);
 
-    // ── Anti-Demote: kick anyone who demotes an admin ─────────
     if (action === 'demote' && g.antidemote) {
       try {
         const meta   = await sock.groupMetadata(id);
@@ -919,7 +889,7 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
         if (botIsAdmin) {
           for (const jid of participants) {
             const isAdmin = meta.participants.find(p => norm(p.id) === norm(jid))?.admin;
-            if (!isAdmin) { // was demoted (no longer admin)
+            if (!isAdmin) {
               await sock.groupParticipantsUpdate(id, [jid], 'remove').catch(() => {});
               await sock.sendMessage(id, {
                 text: `⚠️ @${jid.split('@')[0]} was removed for demoting an admin.`,
@@ -931,7 +901,6 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
       } catch {}
     }
 
-    // ── Welcome message ───────────────────────────────────────
     if (action === 'add' && g.welcome) {
       for (const jid of participants) {
         const msg = (g.welcomeMsg || 'Welcome @user!').replace('@user', `@${jid.split('@')[0]}`);
@@ -943,10 +912,6 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
   sessions.set(sessionId, sock);
   logger.info({ sessionId }, '🔌 Session initialized');
 
-  // Pairing code mode is requested from the QR event above. That matches the
-  // Baileys pairing-code flow and lets WhatsApp send its own native phone
-  // notification/prompt ("enter this code") instead of only returning a code
-  // through our HTTP/SSE endpoints.
   async function requestPairingCodeWithRetry() {
     const cleanPhone = String(phoneNumber).replace(/\D/g, '');
     let lastErr = null;
@@ -973,10 +938,8 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
 
 export async function deleteSession(sessionId) {
   const sock = sessions.get(sessionId);
-  // Capture phone BEFORE deleting
   const phone = sock?.user?.id?.split('@')[0]?.split(':')[0]
     || sessionInfo.get(sessionId)?.phone || '';
-  const ownJid = sock?.user?.id || '';
 
   if (sock) { try { await sock.logout(); } catch {} sessions.delete(sessionId); }
   stopPresenceLoops(sessionId);
@@ -984,13 +947,11 @@ export async function deleteSession(sessionId) {
   sessionStatus.delete(sessionId);
   sessionInfo.delete(sessionId);
 
-  // Remove all DB data for this session
   db.sessions.delete(sessionId);
   db.sessionSettings.delete(sessionId);
   db.groups.deleteBySession(sessionId);
   await deleteMongoAuthState(sessionId).catch(() => {});
 
-  // Remove phone from global owners list
   if (phone) {
     const owners = db.settings.getValue('owners') || [];
     const filtered = owners.filter(o => o !== phone);
@@ -1013,10 +974,8 @@ export function isConnectedSessionOwner(jid) {
 }
 
 export function getAllSessions() {
-  // Merge live sessions + any known sessions currently reconnecting/connecting
   const all = new Map();
 
-  // Start with persisted info for all known sessions (stable baseline)
   for (const [id, info] of sessionInfo.entries()) {
     const status = sessionStatus.get(id) || 'reconnecting';
     const sock = sessions.get(id);
@@ -1031,7 +990,6 @@ export function getAllSessions() {
     });
   }
 
-  // Add any live sessions not yet in sessionInfo
   for (const [id, sock] of sessions.entries()) {
     if (!all.has(id)) {
       all.set(id, {
@@ -1052,7 +1010,6 @@ export function getAllSessions() {
 export async function initAllSessions() {
   initViewOnce();
 
-  // Discover existing sessions from Firebase db.sessions (no filesystem scan needed)
   const saved = db.sessions.all();
   const ids = Object.keys(saved).filter(id => id && typeof id === 'string');
 
@@ -1062,9 +1019,6 @@ export async function initAllSessions() {
     return;
   }
 
-  // Validate auth exists in MongoDB before loading each session.
-  // Sessions without auth (cleared/logged-out) are pruned from db.sessions
-  // so they don't produce orphaned QR-only sessions on every restart.
   logger.info({ count: ids.length }, 'Validating session auth before loading...');
   const validIds = [];
   for (const id of ids) {
@@ -1090,5 +1044,16 @@ export async function initAllSessions() {
   }
 }
 
-export default { createSession, deleteSession, getSession, getAllSessions, initAllSessions,
-  sessions, botEvents, sessionQRs, sessionStatus, setMessageHandler, setConnectionHandler };
+export default {
+  createSession,
+  deleteSession,
+  getSession,
+  getAllSessions,
+  initAllSessions,
+  sessions,
+  botEvents,
+  sessionQRs,
+  sessionStatus,
+  setMessageHandler,
+  setConnectionHandler,
+};
