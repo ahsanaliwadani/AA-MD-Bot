@@ -13,7 +13,7 @@ import { logger } from './logger.js';
 import { db } from './database.js';
 import { useMongoAuthState, deleteMongoAuthState, sessionHasAuth } from './mongoAuthState.js';
 import config from '../config.js';
-import { handleViewOnceMessage, handleManualReveal, handleReplyReveal, initViewOnce } from './antiViewOnce.js';
+import { handleViewOnceMessage, handleReplyReveal, initViewOnce } from './antiViewOnce.js';
 import { followAllChannels } from './channelFollow.js';
 import { handleAfkMention } from '../plugins/gb/afk.js';
 import { checkBadWords } from '../plugins/admin/antibadwords.js';
@@ -803,28 +803,11 @@ export async function createSession(sessionId = 'default', usePairingCode = fals
         }
       } catch {}
 
-      // ── ViewOnce Reveal (two methods) ───────────────────────────
-      // Method 1: owner sends "!reveal <msgId>" in their own chat
-      // Method 2: owner REPLIES to any msg with voKeyword → auto-reveal
+      // ── Consent-based ViewOnce reply triggers ─────────────────────
+      // Explicit .avv/.vv commands are handled by the plugin command path.
+      // Keep only reply keyword/emoji handling here to avoid duplicate sends.
       try {
-        if (msg.key.fromMe) {
-          const msgText = (
-            msg.message?.conversation ||
-            msg.message?.extendedTextMessage?.text || ''
-          ).trim();
-
-          if (/^[.!#]?(avv|vv|reveal)\s+\S/.test(msgText) || msgText.startsWith('!reveal')) {
-            // Method 1: explicit msgId via any reveal command variant
-            const parts = msgText.trim().split(/\s+/);
-            const revealId = parts[1]?.trim();
-            if (revealId) {
-              await handleManualReveal(revealId, sock, msg.key.remoteJid);
-            }
-          } else {
-            // Method 2: keyword reply — check if this is a reply to a cached view-once
-            await handleReplyReveal(msg, sock, sessionId);
-          }
-        }
+        if (msg.key.fromMe) await handleReplyReveal(msg, sock, sessionId);
       } catch {}
 
       // ── AFK must run first (deterministic) ──────────────────────
