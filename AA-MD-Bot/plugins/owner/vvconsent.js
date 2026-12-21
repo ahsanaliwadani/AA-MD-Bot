@@ -5,7 +5,7 @@ import { purgeViewOnceForSender } from '../../lib/antiViewOnce.js';
 
 function senderKey(jid) {
   if (!jid) return null;
-  return String(jid).split(':')[0];
+  return String(jid).split('@')[0].split(':')[0];
 }
 
 export default {
