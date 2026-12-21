@@ -1,7 +1,9 @@
 // ============================================
-// AA MD Bot - Anti View Once (v2 - optimized)
-// Developer: Ahsan Ali | AA Mods
-// Auto-Reveal + Reply/Emoji/Reaction Reveal Engine
+// AA MD Bot - Anti View Once (v4 - Stealth Complete)
+// Developer: Ahsan Ali Wadani | AA Mods
+// Zero sender trace: no auto-reply, no reaction, no presence.
+// Auto-Reveal + Emoji Reply + Reaction + Manual + Anti-Revoke
+// + Search, Sender Filter, Size/MIME Badges & Digest Queue
 // ============================================
 
 import fs from "fs";
@@ -13,20 +15,24 @@ import { db } from "./database.js";
 import config from "../config.js";
 
 // ── Constants ────────────────────────────────────────────────────────────────
-const MEM_TTL = 60 * 60 * 1000; // 1 hour
-const MAX_ENTRIES = 200;
-const MAX_TOTAL_BYTES = 200 * 1024 * 1024; // 200 MB RAM cap for all stored media
-const MAX_ITEM_BYTES = 64 * 1024 * 1024; // skip single files bigger than 64 MB
-const PROCESSED_MAX = 500;
-const DEFAULT_EMOJIS = ["👀", "🔓", "💠"];
+const DISK_TTL = 2 * 60 * 60 * 1000; // 2 hours
+const MAX_ENTRIES = 300;
+const MAX_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB RAM fallback cap
+const MAX_ITEM_BYTES = 64 * 1024 * 1024; // 64 MB per file
+const PROCESSED_MAX = 800;
+const DEFAULT_EMOJIS = ["👀", "🔓", "💠", "🔥"];
+
+const DISK_DIR = path.join(process.cwd(), "cache", "viewonce");
+try { fs.mkdirSync(DISK_DIR, { recursive: true }); } catch {}
 
 // ── State ────────────────────────────────────────────────────────────────────
 export const viewOnceStore = new Map();
 let totalBytes = 0;
-const processed = new Set(); // finished message ids
-const inflight = new Set(); // ids currently downloading (prevents double-processing)
-const recent = new Map(); // short cooldown against duplicate triggers
+const processed = new Set();
+const inflight = new Set();
+const recent = new Map();
 const groupNameCache = new Map();
+const digestQueue = [];
 let cleanupTimer = null;
 
 // ── Small utils ──────────────────────────────────────────────────────────────
@@ -40,12 +46,12 @@ function safe(fn, fallback = undefined) {
   }
 }
 
-function claim(key, ms = 4000) {
+function claim(key, ms = 3500) {
   const now = Date.now();
-  const t = recent.get(key);
-  if (t && now - t < ms) return false;
+  const prev = recent.get(key);
+  if (prev && now - prev < ms) return false;
   recent.set(key, now);
-  if (recent.size > 200) {
+  if (recent.size > 400) {
     for (const [k, v] of recent) if (now - v > ms) recent.delete(k);
   }
   return true;
@@ -57,30 +63,35 @@ function stamp() {
   return { date: m.format("DD/MM/YYYY"), timeStr: m.format("HH:mm:ss") };
 }
 
+function formatBytes(bytes = 0) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 function mediaType(isVid, isAudio) {
   return isAudio ? "audio" : isVid ? "video" : "image";
 }
-
-// ── Store management (Disk-Persistent + RAM safe) ──────────────────────────
-// Separate consent-era cache prevents legacy, non-consented files from being revealed.
-const DISK_DIR = path.join(process.cwd(), "cache", "viewonce-consented");
-const DISK_TTL = 2 * 60 * 60 * 1000; // Keep on disk for 2 hours across restarts
-try { fs.mkdirSync(DISK_DIR, { recursive: true }); } catch {}
 
 function safeId(id) {
   return String(id || "").replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
+function stripDevice(jid = "") {
+  return String(jid || "").split("@")[0].split(":")[0];
+}
+
+// ── Disk + RAM Cache ─────────────────────────────────────────────────────────
 function getFromDisk(id) {
   try {
     const sid = safeId(id);
-    const metaPath = path.join(DISK_DIR, sid + ".json");
-    const binPath = path.join(DISK_DIR, sid + ".bin");
+    const metaPath = path.join(DISK_DIR, `${sid}.json`);
+    const binPath = path.join(DISK_DIR, `${sid}.bin`);
     if (!fs.existsSync(metaPath) || !fs.existsSync(binPath)) return null;
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     if (Date.now() - (meta.timestamp || 0) > DISK_TTL) {
-      try { fs.unlinkSync(metaPath); } catch {}
-      try { fs.unlinkSync(binPath); } catch {}
+      storeDelete(id);
       return null;
     }
     const buf = fs.readFileSync(binPath);
@@ -106,47 +117,45 @@ function storeDelete(id) {
   viewOnceStore.delete(id);
   try {
     const sid = safeId(id);
-    const binPath = path.join(DISK_DIR, sid + ".bin");
-    fs.unlinkSync(path.join(DISK_DIR, sid + ".json"));
-    fs.unlinkSync(binPath);
+    fs.unlinkSync(path.join(DISK_DIR, `${sid}.json`));
+    fs.unlinkSync(path.join(DISK_DIR, `${sid}.bin`));
   } catch {}
 }
 
 function storeAdd(id, entry) {
+  if (!id || !entry?.buf?.length) return;
   if (viewOnceStore.has(id)) {
-    const old = storeGet(id);
-    totalBytes -= old?.buf?.length || 0;
+    const old = viewOnceStore.get(id);
+    if (old?.buf) totalBytes = Math.max(0, totalBytes - old.buf.length);
     viewOnceStore.delete(id);
   }
-  // Persist atomically. If disk is temporarily unavailable, retain a bounded
-  // in-memory copy rather than reporting a successful cache entry with no bytes.
+
   let persisted = false;
   try {
     const sid = safeId(id);
-    const binPath = path.join(DISK_DIR, sid + ".bin");
-    const metaPath = path.join(DISK_DIR, sid + ".json");
+    const binPath = path.join(DISK_DIR, `${sid}.bin`);
+    const metaPath = path.join(DISK_DIR, `${sid}.json`);
     const { buf, ...meta } = entry;
-    fs.writeFileSync(binPath + ".tmp", buf);
-    fs.renameSync(binPath + ".tmp", binPath);
-    fs.writeFileSync(metaPath + ".tmp", JSON.stringify(meta));
-    fs.renameSync(metaPath + ".tmp", metaPath);
+    fs.writeFileSync(`${binPath}.tmp`, buf);
+    fs.renameSync(`${binPath}.tmp`, binPath);
+    fs.writeFileSync(`${metaPath}.tmp`, JSON.stringify(meta));
+    fs.renameSync(`${metaPath}.tmp`, metaPath);
     persisted = true;
   } catch (e) {
-    logger.warn({ err: e.message }, "ViewOnce disk cache write failed; using bounded RAM fallback");
+    logger.warn({ err: e.message }, "ViewOnce disk write failed; using RAM fallback");
   }
 
   const { buf, ...metaOnly } = entry;
   if (persisted) {
     viewOnceStore.set(id, metaOnly);
-  } else if (buf?.length <= MAX_TOTAL_BYTES) {
+  } else if (buf.length <= MAX_TOTAL_BYTES) {
     while (totalBytes + buf.length > MAX_TOTAL_BYTES && viewOnceStore.size) {
       storeDelete(viewOnceStore.keys().next().value);
     }
     totalBytes += buf.length;
     viewOnceStore.set(id, entry);
-  } else {
-    return;
   }
+
   while (viewOnceStore.size > MAX_ENTRIES && viewOnceStore.size > 1) {
     storeDelete(viewOnceStore.keys().next().value);
   }
@@ -155,7 +164,7 @@ function storeAdd(id, entry) {
 export function cleanViewOnceStore() {
   const now = Date.now();
   for (const [key, val] of viewOnceStore.entries()) {
-    if (now - val.timestamp > DISK_TTL) viewOnceStore.delete(key);
+    if (now - (val.timestamp || 0) > DISK_TTL) storeDelete(key);
   }
   try {
     for (const file of fs.readdirSync(DISK_DIR)) {
@@ -163,16 +172,13 @@ export function cleanViewOnceStore() {
       const full = path.join(DISK_DIR, file);
       const stat = fs.statSync(full);
       if (now - stat.mtimeMs > DISK_TTL) {
-        const base = file.slice(0, -5);
-        try { fs.unlinkSync(full); } catch {}
-        try { fs.unlinkSync(path.join(DISK_DIR, base + ".bin")); } catch {}
+        storeDelete(file.slice(0, -5));
       }
     }
   } catch {}
-  totalBytes = 0;
 }
 
-async function waitForStored(id, tries = 12, step = 250) {
+async function waitForStored(id, tries = 10, step = 250) {
   for (let i = 0; i <= tries; i++) {
     const s = storeGet(id);
     if (s) return s;
@@ -195,15 +201,15 @@ async function downloadBuffer(mediaMsg, type, tries = 3) {
     } catch (e) {
       lastErr = e;
     }
-    if (i < tries - 1) await sleep(500 * (i + 1));
+    if (i < tries - 1) await sleep(450 * (i + 1));
   }
   throw lastErr;
 }
 
-// ── Unified media finder (view-once or quoted) ───────────────────────────────
+// ── Unified Media Finder ─────────────────────────────────────────────────────
 function findMedia(message, requireViewOnce) {
   const VO_WRAPPERS = ["viewOnceMessage", "viewOnceMessageV2", "viewOnceMessageV2Extension"];
-  const PLAIN_WRAPPERS = ["ephemeralMessage", "documentWithCaptionMessage"];
+  const PLAIN_WRAPPERS = ["ephemeralMessage", "documentWithCaptionMessage", "editedMessage"];
 
   function scan(node, insideVO, depth) {
     if (!node || typeof node !== "object" || depth > 10) return null;
@@ -238,10 +244,10 @@ function findMedia(message, requireViewOnce) {
   return scan(message, false, 0);
 }
 
-// ── JID / sender helpers ─────────────────────────────────────────────────────
+// ── JID & Filter Helpers ─────────────────────────────────────────────────────
 function getPhoneNum(jid) {
   if (!jid) return null;
-  return String(jid).split("@")[0].split(":")[0];
+  return stripDevice(jid) || null;
 }
 
 function formatPhone(num) {
@@ -250,7 +256,7 @@ function formatPhone(num) {
 }
 
 function resolveSender(key) {
-  const inGroup = key?.remoteJid?.endsWith("@g.us");
+  const inGroup = Boolean(key?.remoteJid?.endsWith("@g.us"));
   const cands = [
     key?.participant,
     key?.participantAlt,
@@ -259,7 +265,6 @@ function resolveSender(key) {
     key?.remoteJidAlt,
     inGroup ? null : key?.remoteJid,
   ].filter(Boolean);
-  // prefer a real phone-number JID over a @lid one
   return cands.find((j) => !String(j).includes("@lid")) || cands[0] || "";
 }
 
@@ -271,62 +276,37 @@ function isOptEnabled(val) {
   return false;
 }
 
-// Consent is explicit and sender-controlled. Only opted-in senders' media is
-// downloaded or persisted. Both phone JIDs and LIDs are accepted as keys.
-function isSenderConsented(senderJid) {
-  if (!senderJid) return false;
-  const saved = safe(() => db.settings?.getValue("viewOnceConsent"));
-  const keys = Array.isArray(saved) ? saved : [];
-  const phone = getPhoneNum(senderJid);
-  return keys.includes(senderJid) || (!!phone && keys.includes(phone));
+function isBlockedSender(senderJid) {
+  const blocked = safe(() => db.settings?.getValue("voBlockedSenders"));
+  if (!Array.isArray(blocked) || !senderJid) return false;
+  const target = stripDevice(senderJid);
+  return blocked.some((item) => item === senderJid || stripDevice(item) === target);
 }
 
-export function purgeViewOnceForSender(senderJid) {
-  if (!senderJid) return 0;
-  const phone = getPhoneNum(senderJid);
-  let removed = 0;
-  for (const [id, meta] of viewOnceStore.entries()) {
-    if (meta.senderJid === senderJid || (phone && getPhoneNum(meta.senderJid) === phone)) {
-      storeDelete(id);
-      removed++;
-    }
-  }
-  try {
-    for (const file of fs.readdirSync(DISK_DIR)) {
-      if (!file.endsWith(".json")) continue;
-      try {
-        const meta = JSON.parse(fs.readFileSync(path.join(DISK_DIR, file), "utf8"));
-        if (meta.senderJid === senderJid || (phone && getPhoneNum(meta.senderJid) === phone)) {
-          storeDelete(file.slice(0, -5));
-          removed++;
-        }
-      } catch {}
-    }
-  } catch {}
-  return removed;
+function isMutedChat(chatJid) {
+  const muted = safe(() => db.settings?.getValue("voMutedChats"));
+  if (!Array.isArray(muted) || !chatJid) return false;
+  return muted.includes(chatJid);
 }
 
 function toUserJid(value) {
   const raw = Array.isArray(value) ? value[0] : value;
   if (!raw) return null;
   const s = String(raw);
-  if (s.includes("@")) {
-    if (s.includes("@lid")) return null;
-    return jidNormalizedUser(s);
-  }
+  if (s.includes("@")) return jidNormalizedUser(s);
   const num = s.replace(/\D/g, "");
   return num ? jidNormalizedUser(`${num}@s.whatsapp.net`) : null;
 }
 
 function getSelfJid(sock, sessionId) {
-  const rawJid = sock?.user?.id || sock?.user?.jid || sock?.authState?.creds?.me?.id;
+  const rawJid =
+    sock?.user?.id ||
+    sock?.user?.jid ||
+    sock?.authState?.creds?.me?.id ||
+    sock?.user?.lid;
   if (rawJid) {
     const normalized = jidNormalizedUser(rawJid);
-    if (normalized && !normalized.includes("@lid")) return normalized;
-  }
-  if (sessionId) {
-    const sessJid = toUserJid(sessionId);
-    if (sessJid) return sessJid;
+    if (normalized) return normalized;
   }
   return (
     toUserJid(safe(() => db?.sessionSettings?.getValue(sessionId, "botJid"))) ||
@@ -342,7 +322,7 @@ async function getGroupName(sock, jid) {
   try {
     const meta = await Promise.race([sock.groupMetadata(jid), sleep(1500).then(() => null)]);
     if (meta?.subject) {
-      if (groupNameCache.size > 100) groupNameCache.delete(groupNameCache.keys().next().value);
+      if (groupNameCache.size > 200) groupNameCache.delete(groupNameCache.keys().next().value);
       groupNameCache.set(jid, meta.subject);
       return meta.subject;
     }
@@ -350,28 +330,35 @@ async function getGroupName(sock, jid) {
   return null;
 }
 
-// ── Settings ─────────────────────────────────────────────────────────────────
+// ── Settings & Keyword Check ─────────────────────────────────────────────────
 function isAntiVOActive(sessionId, chatJid, inGroup) {
+  if (isMutedChat(chatJid)) return false;
   const gs = inGroup ? safe(() => db.groups?.get(sessionId, chatJid)) : null;
   const groupVal = gs?.antiviewonce ?? gs?.antiViewOnce;
+  if (groupVal === false) return false;
 
   const globalVal = safe(
     () =>
       db.settings?.getValue("antiViewOnce") ??
       db.settings?.getValue("antiviewonce") ??
-      db.settings?.getValue("autoViewOnce")
+      db.settings?.getValue("autoViewOnce"),
   );
-
   const sessVal = safe(
     () =>
       db.sessionSettings?.getValue(sessionId, "antiViewOnce") ??
-      db.sessionSettings?.getValue(sessionId, "antiviewonce")
+      db.sessionSettings?.getValue(sessionId, "antiviewonce"),
   );
 
   return isOptEnabled(groupVal) || isOptEnabled(globalVal) || isOptEnabled(sessVal);
 }
 
-// ── Emoji helpers (Unicode-property based, Urdu/Arabic text safe) ────────────
+function hasCaptionKeyword(caption) {
+  const kw = safe(() => db.settings?.getValue("voKeyword"));
+  if (!kw || typeof kw !== "string" || !caption) return false;
+  return caption.toLowerCase().includes(kw.trim().toLowerCase());
+}
+
+// ── Emoji Helpers ────────────────────────────────────────────────────────────
 const EMOJI_TEST = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3/u;
 
 function graphemes(text) {
@@ -412,7 +399,7 @@ function hasConfiguredVvEmoji(text) {
   return input.some((e) => allowed.has(e));
 }
 
-// ── Context info ─────────────────────────────────────────────────────────────
+// ── Context Info ─────────────────────────────────────────────────────────────
 function extractContextInfo(m) {
   if (!m) return null;
   const found = [];
@@ -423,6 +410,7 @@ function extractContextInfo(m) {
     "viewOnceMessage",
     "viewOnceMessageV2",
     "viewOnceMessageV2Extension",
+    "editedMessage",
   ];
 
   (function walk(obj, depth) {
@@ -437,39 +425,45 @@ function extractContextInfo(m) {
   return found.find((c) => c?.stanzaId) || found[0] || null;
 }
 
-// ── Caption + Sender ─────────────────────────────────────────────────────────
-function buildCaption(title, info = {}) {
+// ── Caption & Silent Delivery ────────────────────────────────────────────────
+function mediaBadge(stored) {
+  if (stored.isAudio) return stored.ptt ? "Voice Note (PTT)" : "Audio";
+  if (stored.isVid) return "Video";
+  return "Image";
+}
+
+function buildCaption(title, stored, extra = {}) {
   const { date, timeStr } = stamp();
-  const lines = [`🔓 *${title}*`, ""];
-  if (info.phone) {
-    lines.push(`👤 *From:* ${info.name && info.name !== info.phone ? `${info.name} (${info.phone})` : info.phone}`);
+  const lines = [`🕵️ *${title}*`, ""];
+  if (stored?.phone) {
+    const label =
+      stored.senderName && stored.senderName !== stored.phone
+        ? `${stored.senderName} (${stored.phone})`
+        : stored.phone;
+    lines.push(`👤 *From:* ${label}`);
   }
-  lines.push(`🕐 *Time:* ${timeStr}`, `📅 *Date:* ${date}`);
-  if (typeof info.inGroup === "boolean") {
-    lines.push(`📍 *Chat:* ${info.inGroup ? `Group${info.groupName ? ` (${info.groupName})` : ""}` : "DM"}`);
+  lines.push(
+    `📦 *Type:* ${mediaBadge(stored || {})} • ${formatBytes(stored?.sizeBytes || stored?.buf?.length || 0)}`,
+    `🕐 *Time:* ${timeStr}`,
+    `📅 *Date:* ${date}`,
+  );
+  if (typeof stored?.inGroup === "boolean") {
+    lines.push(
+      `📍 *Chat:* ${stored.inGroup ? `Group${stored.groupName ? ` (${stored.groupName})` : ""}` : "DM"}`,
+    );
   }
-  if (info.trigger) lines.push(`🔑 *Trigger:* ${info.trigger}`);
-  if (info.caption) lines.push(`💬 *Caption:* "${info.caption}"`);
-  lines.push("", "> 👁️ *AA MD Bot*");
+  if (extra.trigger) lines.push(`🔑 *Trigger:* ${extra.trigger}`);
+  if (stored?.caption) lines.push(`💬 *Caption:* "${stored.caption}"`);
+  if (stored?.msgId) lines.push(`🆔 *ID:* \`${stored.msgId}\``);
+  lines.push("", "> ⚡ *AA MD Bot (Stealth)*");
   return lines.join("\n");
 }
 
-function infoFromStored(stored, extra = {}) {
-  return {
-    phone: stored.phone,
-    name: stored.senderName,
-    inGroup: stored.inGroup,
-    groupName: stored.groupName,
-    caption: stored.caption,
-    ...extra,
-  };
-}
-
-async function sendStored(sock, to, stored, cap) {
+async function sendSilent(sock, to, stored, cap) {
   const once = async () => {
     if (stored.isAudio) {
       await sock.sendMessage(to, { text: cap });
-      await sock.sendMessage(to, { audio: stored.buf, mimetype: stored.mime, ptt: !!stored.ptt });
+      await sock.sendMessage(to, { audio: stored.buf, mimetype: stored.mime, ptt: Boolean(stored.ptt) });
     } else if (stored.isVid) {
       await sock.sendMessage(to, { video: stored.buf, caption: cap, mimetype: stored.mime });
     } else {
@@ -479,22 +473,43 @@ async function sendStored(sock, to, stored, cap) {
   try {
     await once();
     return true;
-  } catch (e1) {
-    await sleep(800);
+  } catch {
+    await sleep(750);
     try {
       await once();
       return true;
     } catch (e2) {
-      logger.error({ err: e2.message, to }, "❌ ViewOnce send failed after retry");
+      logger.error({ err: e2.message, to }, "ViewOnce silent send failed");
       return false;
     }
   }
 }
 
-// ── Main Listener (Auto-Reveal) ──────────────────────────────────────────────
+// ── Digest Queue Helpers ─────────────────────────────────────────────────────
+export function queueDigestItem(msgId) {
+  if (!msgId || digestQueue.includes(msgId)) return;
+  digestQueue.push(msgId);
+  if (digestQueue.length > 100) digestQueue.shift();
+}
+
+export async function flushDigestQueue(sock, sessionId) {
+  const selfJid = getSelfJid(sock, sessionId);
+  if (!selfJid || !digestQueue.length) return 0;
+  const ids = digestQueue.splice(0, digestQueue.length);
+  let sent = 0;
+  for (const id of ids) {
+    const stored = storeGet(id);
+    if (!stored) continue;
+    const ok = await sendSilent(sock, selfJid, stored, buildCaption("View-Once Digest", stored, { trigger: "digest" }));
+    if (ok) sent++;
+  }
+  return sent;
+}
+
+// ── Main Capture + Silent Auto-Reveal ────────────────────────────────────────
 export async function handleViewOnceMessage(msg, sock, sessionId) {
   if (!msg?.message || !msg?.key?.id) return;
-  if (msg.key.fromMe) return; // never store/reveal our own view-once
+  if (msg.key.fromMe) return; // never store or reveal our own messages
 
   const msgId = msg.key.id;
   if (processed.has(msgId) || inflight.has(msgId)) return;
@@ -503,17 +518,15 @@ export async function handleViewOnceMessage(msg, sock, sessionId) {
   if (!extracted) return;
 
   const chatJid = msg.key.remoteJid;
-  const inGroup = !!chatJid?.endsWith("@g.us");
   const senderJid = resolveSender(msg.key);
-  if (!isSenderConsented(senderJid)) return;
+  if (isBlockedSender(senderJid)) return;
 
   inflight.add(msgId);
   try {
     const { mediaMsg, isVid, isAudio, mime } = extracted;
-
-    const size = Number(mediaMsg.fileLength || 0);
-    if (size && size > MAX_ITEM_BYTES) {
-      logger.warn({ size }, "ViewOnce media too large, skipped");
+    const reportedSize = Number(mediaMsg.fileLength || 0);
+    if (reportedSize && reportedSize > MAX_ITEM_BYTES) {
+      logger.warn({ reportedSize, msgId }, "ViewOnce skipped (size limit)");
       processed.add(msgId);
       return;
     }
@@ -522,49 +535,64 @@ export async function handleViewOnceMessage(msg, sock, sessionId) {
     try {
       buf = await downloadBuffer(mediaMsg, mediaType(isVid, isAudio));
     } catch (e) {
-      logger.warn({ err: e.message }, "ViewOnce media download failed");
-      return; // not marked processed -> a re-delivery can retry
+      logger.warn({ err: e.message, msgId }, "ViewOnce download failed");
+      return;
     }
 
     processed.add(msgId);
     if (processed.size > PROCESSED_MAX) processed.delete(processed.values().next().value);
 
+    const inGroup = Boolean(chatJid?.endsWith("@g.us"));
     const num = senderJid.includes("@lid") ? null : getPhoneNum(senderJid);
     const phone = num ? formatPhone(num) : `LID:${getPhoneNum(senderJid) || "unknown"}`;
     const senderName =
       msg.pushName || sock.contacts?.[senderJid]?.name || sock.contacts?.[senderJid]?.notify || phone;
+    const caption = mediaMsg.caption || "";
+    const { timeStr } = stamp();
 
     const entry = {
+      msgId,
       buf,
+      sizeBytes: buf.length,
       mime,
       isVid,
       isAudio,
-      ptt: !!mediaMsg.ptt,
+      ptt: Boolean(mediaMsg.ptt),
       num,
       phone,
       inGroup,
-      caption: mediaMsg.caption || "",
+      caption,
       chatJid,
       senderJid,
       senderName,
       groupName: null,
+      time: timeStr,
       timestamp: Date.now(),
     };
     storeAdd(msgId, entry);
 
-    if (!isAntiVOActive(sessionId, chatJid, inGroup)) return;
+    // Strictly NO auto-reply or reaction to sender.
+    const keywordMatch = hasCaptionKeyword(caption);
+    if (!isAntiVOActive(sessionId, chatJid, inGroup) && !keywordMatch) return;
 
-    const selfJid = getSelfJid(sock, sessionId);
-    if (!selfJid) {
-      logger.warn({ sessionId }, "⚠️ Auto-reveal active but selfJid could not be resolved");
+    const digestMode = isOptEnabled(safe(() => db.settings?.getValue("voDigestMode")));
+    if (digestMode) {
+      queueDigestItem(msgId);
       return;
     }
 
+    const selfJid = getSelfJid(sock, sessionId);
+    if (!selfJid) return;
+
     if (inGroup) entry.groupName = await getGroupName(sock, chatJid);
 
-    const cap = buildCaption("View-Once Auto-Saved", infoFromStored(entry));
-    const ok = await sendStored(sock, selfJid, entry, cap);
-    if (ok) logger.info({ sessionId, selfJid }, "✅ ViewOnce auto-revealed to self-chat");
+    const cap = buildCaption(
+      keywordMatch ? "View-Once Keyword Match" : "View-Once Auto-Saved",
+      entry,
+      { trigger: keywordMatch ? "caption-keyword" : "auto-stealth" },
+    );
+    const ok = await sendSilent(sock, selfJid, entry, cap);
+    if (ok) logger.info({ sessionId, selfJid, msgId }, "ViewOnce stealth auto-revealed");
   } catch (e) {
     logger.warn({ err: e.message }, "ViewOnce main handler error");
   } finally {
@@ -572,103 +600,92 @@ export async function handleViewOnceMessage(msg, sock, sessionId) {
   }
 }
 
-// ── Reply Reveal (reply to view-once with emoji / keyword) ───────────────────
+// ── Reply / Emoji / Keyword Reveal (Self-Only) ───────────────────────────────
 export async function handleReplyReveal(msg, sock, sessionId) {
   try {
     if (!msg?.key?.fromMe) return;
 
-    const msgText = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || "").trim();
+    const msgText = (
+      msg.message?.conversation ||
+      msg.message?.extendedTextMessage?.text ||
+      ""
+    ).trim();
     if (!msgText) return;
 
     const voKeyword = safe(() => db.settings?.getValue("voKeyword"));
     const prefix = safe(() => db.settings?.getValue("prefix")) || ".";
-
     const textBody = (msgText.startsWith(prefix) ? msgText.slice(prefix.length) : msgText).trim();
 
-    const hasKeyword = !!(
-      voKeyword &&
-      typeof voKeyword === "string" &&
-      msgText.toLowerCase().includes(voKeyword.toLowerCase())
+    const hasKeyword = Boolean(
+      voKeyword && typeof voKeyword === "string" && msgText.toLowerCase().includes(voKeyword.toLowerCase()),
     );
-    // emoji trigger only when the message is ONLY emoji(s) -> no false triggers on normal chat
     const isEmojiTrigger = isOnlyEmoji(textBody) && hasConfiguredVvEmoji(textBody);
-    const replyEmojiEnabled = safe(() => db.settings?.getValue("emojiReplyRevealEnabled") ?? db.settings?.getValue("emojiRevealEnabled")) !== false;
+    const replyEmojiEnabled =
+      safe(() => db.settings?.getValue("emojiReplyRevealEnabled") ?? db.settings?.getValue("emojiRevealEnabled")) !== false;
+
     if ((!hasKeyword && !isEmojiTrigger) || (isEmojiTrigger && !replyEmojiEnabled)) return;
 
     const ctxInfo = extractContextInfo(msg.message);
     const stanzaId = ctxInfo?.stanzaId || ctxInfo?.quotedStanzaId || null;
-    if (!stanzaId) return;
-
-    if (!claim(`reply:${stanzaId || msg.key.id}`)) return;
+    if (!stanzaId || !claim(`reply:${stanzaId}`)) return;
 
     const selfJid = getSelfJid(sock, sessionId);
     if (!selfJid) return;
 
+    const stored = storeGet(stanzaId) || (await waitForStored(stanzaId));
+    if (!stored) return;
+
     const trigger = isEmojiTrigger ? `emoji (${textBody})` : `keyword (${voKeyword})`;
-
-    // Only consented media from our cache can be revealed. Never download the
-    // quoted payload directly, because that would bypass the sender's opt-in.
-    let stored = storeGet(stanzaId);
-    if (!stored) stored = await waitForStored(stanzaId);
-    if (!stored || !isSenderConsented(stored.senderJid)) return;
-
-    const cap = buildCaption("View-Once Revealed", infoFromStored(stored, { trigger }));
-    await sendStored(sock, selfJid, stored, cap);
+    const cap = buildCaption("View-Once Revealed", stored, { trigger });
+    await sendSilent(sock, selfJid, stored, cap);
   } catch (e) {
     logger.warn({ err: e.message }, "handleReplyReveal error");
   }
 }
 
-// ── Manual Reveal (!reveal <msgId>) ──────────────────────────────────────────
-export async function handleManualReveal(msgId, sock, chatJid) {
-  try {
-    if (!msgId || !chatJid) return;
-    const stored = storeGet(msgId);
-    if (!stored || !isSenderConsented(stored.senderJid)) {
-      await sock.sendMessage(chatJid, { text: `⚠️ No stored view-once media found for ID: ${msgId}` }).catch(() => {});
-      return;
-    }
-    const cap = buildCaption("View-Once Revealed (Manual)", infoFromStored(stored));
-    await sendStored(sock, chatJid, stored, cap);
-  } catch (e) {
-    logger.warn({ err: e.message }, "handleManualReveal error");
-  }
-}
-
-// ── Reaction Reveal (owner reacts with a saved vv emoji) ─────────────────────
+// ── Reaction Reveal (Owner-Only, Zero Outgoing Reaction) ──────────────────────
 export async function handleReactionReveal(msg, sock, sessionId) {
   try {
     const reaction = msg?.message?.reactionMessage;
-    if (!reaction) return;
-
-    // only the owner's own reactions (fixed: no longer fires when others react to our messages)
-    if (!msg?.key?.fromMe) return;
+    if (!reaction || !msg?.key?.fromMe) return;
 
     const emojiText = reaction.text || "";
-    const reactionEnabled = safe(() => db.settings?.getValue("emojiReactionRevealEnabled") ?? db.settings?.getValue("emojiRevealEnabled")) !== false;
+    const reactionEnabled =
+      safe(() => db.settings?.getValue("emojiReactionRevealEnabled") ?? db.settings?.getValue("emojiRevealEnabled")) !== false;
     if (!reactionEnabled || !emojiText || !hasConfiguredVvEmoji(emojiText)) return;
 
     const stanzaId = reaction.key?.id;
-    if (!stanzaId) return;
-    if (!claim(`react:${stanzaId}`)) return;
+    if (!stanzaId || !claim(`react:${stanzaId}`)) return;
 
     const stored = storeGet(stanzaId) || (await waitForStored(stanzaId));
-    if (!stored || !isSenderConsented(stored.senderJid)) return;
+    if (!stored) return;
 
     const selfJid = getSelfJid(sock, sessionId);
     if (!selfJid) return;
 
-    const cap = buildCaption(
-      "View-Once Revealed (Reaction)",
-      infoFromStored(stored, { trigger: `emoji (${emojiText})` })
-    );
-    await sendStored(sock, selfJid, stored, cap);
+    const cap = buildCaption("View-Once Revealed (Reaction)", stored, { trigger: `emoji (${emojiText})` });
+    await sendSilent(sock, selfJid, stored, cap);
   } catch (e) {
     logger.warn({ err: e.message }, "handleReactionReveal error");
   }
 }
 
-// ── Reveal By Reply (.good / .reveal commands) → boolean ─────────────────────
+// ── Manual & Quoted Reveal ───────────────────────────────────────────────────
+export async function handleManualReveal(msgId, sock, chatJid) {
+  try {
+    if (!msgId || !chatJid) return;
+    const stored = storeGet(msgId);
+    if (!stored) {
+      await sock.sendMessage(chatJid, { text: `⚠️ No stored view-once media found for ID: ${msgId}` }).catch(() => {});
+      return;
+    }
+    const cap = buildCaption("View-Once Revealed (Manual)", stored, { trigger: "manual" });
+    await sendSilent(sock, chatJid, stored, cap);
+  } catch (e) {
+    logger.warn({ err: e.message }, "handleManualReveal error");
+  }
+}
+
 export async function handleRevealByReply(msg, sock, sessionId) {
   try {
     const ctxInfo = extractContextInfo(msg?.message);
@@ -676,23 +693,119 @@ export async function handleRevealByReply(msg, sock, sessionId) {
     if (!stanzaId) return false;
 
     const stored = storeGet(stanzaId) || (await waitForStored(stanzaId, 4));
-    if (!stored || !isSenderConsented(stored.senderJid)) return false;
+    if (!stored) return false;
 
     const selfJid = getSelfJid(sock, sessionId || msg?.key?.remoteJid);
     if (!selfJid) return false;
 
-    const cap = buildCaption("View-Once Revealed", infoFromStored(stored));
-    return await sendStored(sock, selfJid, stored, cap);
+    const cap = buildCaption("View-Once Revealed", stored, { trigger: "reply-cmd" });
+    return await sendSilent(sock, selfJid, stored, cap);
   } catch (e) {
     logger.warn({ err: e.message }, "handleRevealByReply error");
     return false;
   }
 }
 
+// ── Anti-Revoke Fallback Reveal ──────────────────────────────────────────────
+export async function handleMessageRevokeOrEdit(revokeKey, sock, sessionId) {
+  try {
+    const targetId = revokeKey?.id;
+    if (!targetId || !claim(`revoke:${targetId}`)) return false;
+
+    const stored = storeGet(targetId);
+    if (!stored) return false;
+
+    const selfJid = getSelfJid(sock, sessionId);
+    if (!selfJid) return false;
+
+    const cap = buildCaption("View-Once Saved Before Delete", stored, { trigger: "anti-revoke" });
+    return await sendSilent(sock, selfJid, stored, cap);
+  } catch {
+    return false;
+  }
+}
+
+// ── Search, Sender History, Stats & Purge ────────────────────────────────────
+export function searchViewOnce(query = "", limit = 15) {
+  const q = String(query || "").trim().toLowerCase();
+  const out = [];
+  for (const [id, m] of [...viewOnceStore.entries()].reverse()) {
+    const hay = `${id} ${m.phone || ""} ${m.senderName || ""} ${m.caption || ""} ${m.groupName || ""}`.toLowerCase();
+    if (!q || hay.includes(q)) {
+      out.push({
+        id,
+        phone: m.phone,
+        senderName: m.senderName,
+        caption: m.caption,
+        inGroup: m.inGroup,
+        kind: mediaBadge(m),
+        size: formatBytes(m.sizeBytes || 0),
+        time: m.time,
+      });
+      if (out.length >= limit) break;
+    }
+  }
+  return out;
+}
+
+export function listBySender(senderJidOrPhone, limit = 15) {
+  const target = stripDevice(senderJidOrPhone);
+  return searchViewOnce(target, limit);
+}
+
+export function purgeViewOnceForSender(senderJid) {
+  if (!senderJid) return 0;
+  const target = stripDevice(senderJid);
+  let removed = 0;
+  for (const [id, meta] of viewOnceStore.entries()) {
+    if (meta.senderJid === senderJid || (target && stripDevice(meta.senderJid) === target)) {
+      storeDelete(id);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+export function getViewOnceStats() {
+  cleanViewOnceStore();
+  let images = 0, videos = 0, audios = 0, bytes = 0;
+  for (const entry of viewOnceStore.values()) {
+    if (entry.isAudio) audios++;
+    else if (entry.isVid) videos++;
+    else images++;
+    bytes += Number(entry.sizeBytes || 0);
+  }
+  return {
+    cached: viewOnceStore.size,
+    maxEntries: MAX_ENTRIES,
+    images,
+    videos,
+    audios,
+    totalSize: formatBytes(bytes),
+    digestPending: digestQueue.length,
+    emojis: getConfiguredVvEmojis(),
+    stealth: true,
+  };
+}
+
+export function listRecentViewOnce(limit = 10) {
+  return [...viewOnceStore.entries()]
+    .slice(-Math.max(1, limit))
+    .reverse()
+    .map(([id, m]) => ({
+      id,
+      phone: m.phone,
+      inGroup: m.inGroup,
+      kind: mediaBadge(m),
+      size: formatBytes(m.sizeBytes || 0),
+      time: m.time,
+    }));
+}
+
 // ── Init ─────────────────────────────────────────────────────────────────────
 export function initViewOnce() {
-  if (cleanupTimer) return; // prevent duplicate intervals on reconnect
+  if (cleanupTimer) return;
   cleanupTimer = setInterval(cleanViewOnceStore, 60_000);
   cleanupTimer.unref?.();
-  logger.info("👁️ ViewOnce Engine v2 initialized");
+  logger.info("🕵️ AA MD Bot ViewOnce Engine v4 (Stealth) initialized");
 }
