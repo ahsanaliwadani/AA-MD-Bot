@@ -44,7 +44,7 @@ function extractEmojis(text = '') {
 export default {
   command: 'vvemoji',
   alias: ['vemoji', 'voemoji', 'setvvemoji'],
-  description: 'Set emojis that reveal view-once when you reply with them',
+  description: 'Configure emoji triggers for sender-opted-in ViewOnce media',
   category: 'owner',
   ownerOnly: true,
   usage: '.vvemoji 👀 🔓 💠 | .vvemoji off | .vvemoji status',
@@ -63,9 +63,9 @@ export default {
         `React trigger: *${reactEnabled ? 'ON ✅' : 'OFF ❌'}*\n` +
         `Current emojis: ${Array.isArray(current) ? current.join(' ') : current}\n\n` +
         `📌 *How to use:*\n` +
-        `Reply to any view-once photo/video/audio with one of these emojis,\n` +
-        `or react to that view-once message with one saved emoji.\n` +
-        `The bot silently sends the revealed media to your (You) chat, like *.vv* / *.avv*.\n\n` +
+        `Reply to a consented ViewOnce photo/video/audio with one of these emojis,\n` +
+        `or react to that consented ViewOnce message with one saved emoji.\n` +
+        `Only sender-opted-in media can be sent to your (You) chat.\n\n` +
         `• *${prefix}vvemoji 👀 🔓 💠* — set emoji list\n` +
         `• *${prefix}vvemoji reply on/off* — toggle reply emoji reveal\n` +
         `• *${prefix}vvemoji react on/off* — toggle reaction emoji reveal\n` +
@@ -105,6 +105,6 @@ Reply aur react dono separate systems hain.
     db.settings.setValue('emojiReplyRevealEnabled', true);
     db.settings.setValue('emojiReactionRevealEnabled', true);
     await saveNow('settings');
-    return reply(`✅ *ViewOnce emoji set saved:* ${emojis.slice(0, 12).join(' ')}\n\nReply or react to a view-once with any saved emoji to reveal it in your (You) chat.\n\n> 👁️ *AA MD Bot*`);
+    return reply(`✅ *ViewOnce emoji set saved:* ${emojis.slice(0, 12).join(' ')}\n\nReply or react to sender-opted-in media with a saved emoji.\n\n> 👁️ *AA MD Bot*`);
   },
 };
