@@ -92,18 +92,20 @@ function getFromDisk(id) {
 function storeGet(id) {
   if (!id) return null;
   const mem = viewOnceStore.get(id) || null;
+  if (mem?.buf) return mem;
   const disk = getFromDisk(id);
-  if (!disk?.buf) return null;
-  return mem ? { ...mem, ...disk } : disk;
+  if (disk?.buf) return mem ? { ...mem, ...disk } : disk;
+  return null;
 }
 
 function storeDelete(id) {
   if (!id) return;
+  const mem = viewOnceStore.get(id);
+  if (mem?.buf) totalBytes = Math.max(0, totalBytes - mem.buf.length);
   viewOnceStore.delete(id);
   try {
     const sid = safeId(id);
     const binPath = path.join(DISK_DIR, sid + ".bin");
-    if (fs.existsSync(binPath)) totalBytes = Math.max(0, totalBytes - fs.statSync(binPath).size);
     fs.unlinkSync(path.join(DISK_DIR, sid + ".json"));
     fs.unlinkSync(binPath);
   } catch {}
@@ -115,17 +117,35 @@ function storeAdd(id, entry) {
     totalBytes -= old?.buf?.length || 0;
     viewOnceStore.delete(id);
   }
-  // Save media buffer & metadata to disk so it survives bot restarts
+  // Persist atomically. If disk is temporarily unavailable, retain a bounded
+  // in-memory copy rather than reporting a successful cache entry with no bytes.
+  let persisted = false;
   try {
     const sid = safeId(id);
+    const binPath = path.join(DISK_DIR, sid + ".bin");
+    const metaPath = path.join(DISK_DIR, sid + ".json");
     const { buf, ...meta } = entry;
-    fs.writeFileSync(path.join(DISK_DIR, sid + ".bin"), buf);
-    fs.writeFileSync(path.join(DISK_DIR, sid + ".json"), JSON.stringify(meta));
-  } catch {}
+    fs.writeFileSync(binPath + ".tmp", buf);
+    fs.renameSync(binPath + ".tmp", binPath);
+    fs.writeFileSync(metaPath + ".tmp", JSON.stringify(meta));
+    fs.renameSync(metaPath + ".tmp", metaPath);
+    persisted = true;
+  } catch (e) {
+    logger.warn({ err: e.message }, "ViewOnce disk cache write failed; using bounded RAM fallback");
+  }
 
-  // Keep only small metadata in RAM (buf stays on disk -> saves 200MB+ RAM)
   const { buf, ...metaOnly } = entry;
-  viewOnceStore.set(id, metaOnly);
+  if (persisted) {
+    viewOnceStore.set(id, metaOnly);
+  } else if (buf?.length <= MAX_TOTAL_BYTES) {
+    while (totalBytes + buf.length > MAX_TOTAL_BYTES && viewOnceStore.size) {
+      storeDelete(viewOnceStore.keys().next().value);
+    }
+    totalBytes += buf.length;
+    viewOnceStore.set(id, entry);
+  } else {
+    return;
+  }
   while (viewOnceStore.size > MAX_ENTRIES && viewOnceStore.size > 1) {
     storeDelete(viewOnceStore.keys().next().value);
   }
