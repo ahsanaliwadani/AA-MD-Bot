@@ -62,7 +62,8 @@ function mediaType(isVid, isAudio) {
 }
 
 // ── Store management (Disk-Persistent + RAM safe) ──────────────────────────
-const DISK_DIR = path.join(process.cwd(), "cache", "viewonce");
+// Separate consent-era cache prevents legacy, non-consented files from being revealed.
+const DISK_DIR = path.join(process.cwd(), "cache", "viewonce-consented");
 const DISK_TTL = 2 * 60 * 60 * 1000; // Keep on disk for 2 hours across restarts
 try { fs.mkdirSync(DISK_DIR, { recursive: true }); } catch {}
 
