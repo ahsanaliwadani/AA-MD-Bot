@@ -10,7 +10,7 @@ export default {
   category: 'owner',
   ownerOnly: true,
 
-  async execute({ sock, msg, jid, args, reply, react }) {
+  async execute({ sock, msg, jid, args, reply, react, sessionId }) {
     const selfRaw = sock.user?.id || '';
     const selfNum = selfRaw.split('@')[0]?.split(':')[0];
     const selfJid = selfNum ? `${selfNum}@s.whatsapp.net` : jid;
@@ -20,7 +20,7 @@ export default {
       return;
     }
 
-    let found = await handleRevealByReply(msg, sock);
+    let found = await handleRevealByReply(msg, sock, sessionId);
     if (!found) {
       for (let i = 0; i < 5 && !found; i++) {
         await new Promise((resolve) => setTimeout(resolve, 400));
